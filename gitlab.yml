@@ -1,0 +1,165 @@
+# ---------------------------------------------------------------
+# GitLab CI/CD Pipeline
+# - Pipeline runs ONLY when a Merge Request is created or updated
+# - Release pipeline runs ONLY when MR is merged into main branch
+# - Snapshot pipeline runs ONLY for MR targeting non-main branches
+# ---------------------------------------------------------------
+
+image: 
+
+stages:
+  - version
+  - build
+  - nexus-upload
+  - release
+  - cleanup
+
+variables:
+  MAVEN_SETTINGS: "-s ${CI_PROJECT_DIR}/.m2/settings.xml"
+  MAVEN_CLI_OPTS: "${MAVEN_SETTINGS} -Dmaven.repo.local=${CI_PROJECT_DIR}/.m2/repository"
+  VERSION_FILE: version.txt
+
+# ---------------------------------------------------------------
+# WORKFLOW RULES: pipeline triggers only for MR events
+# ---------------------------------------------------------------
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: always
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+      when: always
+    - when: never
+
+# ---------------------------------------------------------------
+# VERSION CALCULATION JOB
+# ---------------------------------------------------------------
+calculate-version:
+  stage: version
+  image: alpine:3.16
+  script:
+    - echo "CI_COMMIT_BRANCH=${CI_COMMIT_BRANCH}"
+    - |
+      if [ ! -f "$VERSION_FILE" ]; then
+        echo "0.0.0" > $VERSION_FILE
+      fi
+    - BASE_VERSION=$(cat $VERSION_FILE)
+    - echo "Base version: $BASE_VERSION"
+    - IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VERSION"
+    - MAJOR=${MAJOR:-0}; MINOR=${MINOR:-0}; PATCH=${PATCH:-0}
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        NEW_MAJOR=$((MAJOR + 1))
+        NEW_VERSION="${NEW_MAJOR}.0.0-RELEASE"
+      else
+        NEW_PATCH=$((PATCH + 1))
+        NEW_VERSION="${MAJOR}.${MINOR}.${NEW_PATCH}-SNAPSHOT"
+      fi
+    - echo "$NEW_VERSION" > new_version.txt
+    - echo "New version: $(cat new_version.txt)"
+  artifacts:
+    paths:
+      - new_version.txt
+    expire_in: 15m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+
+# ---------------------------------------------------------------
+# BUILD JOB (runs for MR and for release pipeline)
+# ---------------------------------------------------------------
+build:
+  stage: build
+  dependencies:
+    - calculate-version
+  script:
+    - VERSION=$(cat new_version.txt)
+    - echo "Building with revision=$VERSION"
+    - mvn -B ${MAVEN_CLI_OPTS} -Drevision="$VERSION" clean package -DskipTests
+  artifacts:
+    paths:
+      - **/target/*.jar
+    expire_in: 1 hour
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+
+# ---------------------------------------------------------------
+# SNAPSHOT UPLOAD (ONLY for MR targeting NON-main)
+# ---------------------------------------------------------------
+nexus-upload-snapshot:
+  stage: nexus-upload
+  dependencies:
+    - build
+  image: 
+  script:
+    - VERSION=$(cat new_version.txt)
+    - |
+      if echo "$VERSION" | grep -q "SNAPSHOT"; then
+        echo "Deploying SNAPSHOT $VERSION to $NEXUS_URL/$NEXUS_SNAPSHOT_REPO"
+        mvn -B ${MAVEN_CLI_OPTS} -Drevision="$VERSION" clean deploy \
+          -DaltDeploymentRepository=nexus::default:${NEXUS_URL}/${NEXUS_SNAPSHOT_REPO} \
+          -Dnexus.username=${NEXUS_USERNAME} \
+          -Dnexus.password=${NEXUS_PASSWORD} \
+          -DskipTests
+      else
+        echo "Not a SNAPSHOT version — skipping"
+      fi
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: always
+    - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"'
+      when: never
+
+# ---------------------------------------------------------------
+# RELEASE DEPLOY (ONLY when MR is merged into main)
+# ---------------------------------------------------------------
+release-deploy:
+  stage: release
+  dependencies:
+    - calculate-version
+    - build
+  image: alpine:3.16
+  before_script:
+    - apk add --no-cache git curl
+    - git config --global user.email "ci@example.com"
+    - git config --global user.name "GitLab CI"
+  script:
+    - VERSION=$(cat new_version.txt)
+    - echo "Release version: $VERSION"
+    - if ! echo "$VERSION" | grep -q "RELEASE"; then echo "Not a RELEASE build — skipping."; exit 0; fi
+    - CLEAN_VERSION=${VERSION%-RELEASE}
+    - echo "Deploying RELEASE: $CLEAN_VERSION"
+    - |
+      mvn -B ${MAVEN_CLI_OPTS} -Drevision="$VERSION" clean deploy \
+        -DaltDeploymentRepository=nexus::default:${NEXUS_URL}/${NEXUS_RELEASE_REPO} \
+        -Dnexus.username=${NEXUS_USERNAME} \
+        -Dnexus.password=${NEXUS_PASSWORD}
+    - echo "$CLEAN_VERSION" > $VERSION_FILE
+    - git remote set-url origin "https://gitlab-ci-token:${GIT_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+    - git add $VERSION_FILE
+    - |
+      if git diff --cached --quiet; then
+        echo "No changes to commit."
+      else
+        git commit -m "chore(ci): update version to ${CLEAN_VERSION} after release"
+        git push origin "HEAD:${CI_COMMIT_REF_NAME}"
+      fi
+    - git tag -a "v${CLEAN_VERSION}" -m "Release ${CLEAN_VERSION}"
+    - git push "https://gitlab-ci-token:${GIT_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" "refs/tags/v${CLEAN_VERSION}"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+
+# ---------------------------------------------------------------
+# CLEANUP JOB (runs only via schedules)
+# ---------------------------------------------------------------
+nexus-cleanup:
+  stage: cleanup
+  image: curlimages/curl:7.88.1
+  script:
+    - |
+      echo "Triggering Nexus cleanup script..."
+      curl -s -u "${NEXUS_USERNAME}:${NEXUS_PASSWORD}" \
+        -X POST "${NEXUS_URL}/service/rest/v1/script/cleanup_snapshots_7d/run" \
+        -H "Content-Type: application/json" -d '{}'
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
